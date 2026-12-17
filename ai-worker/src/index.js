@@ -263,9 +263,71 @@ function bearerToken(request) {
   } catch { return ''; }
 }
 
+function decodeTokenPayload(token) {
+  try {
+    const parts = String(token || '').split('.');
+    if (parts.length < 2) return null;
+    let p = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    while (p.length % 4) p += '=';
+    return JSON.parse(atob(p));
+  } catch { return null; }
+}
+
+async function navD1Flag(env, key) {
+  if (!env || !env.CONTROL_DB || !key) return undefined;
+  try {
+    const row = await env.CONTROL_DB.prepare('SELECT value FROM flags WHERE key = ?').bind(key).first();
+    if (!row) return undefined;
+    return String(row.value || '');
+  } catch { return undefined; }
+}
+
+async function navActiveFlag(env, key) {
+  const d = await navD1Flag(env, key);
+  if (d !== undefined) {
+    if (!d) return false;
+    let b = null;
+    try { b = JSON.parse(d); } catch { b = {}; }
+    if (b && typeof b.until === 'number' && b.until > 0 && b.until < Date.now()) return false;
+    return true;
+  }
+  if (!env || !env.AUTH_USERS || !key) return false;
+  try {
+    const raw = await env.AUTH_USERS.get(key);
+    if (!raw) return false;
+    let b = null;
+    try { b = JSON.parse(raw); } catch { b = {}; }
+    if (b && typeof b.until === 'number' && b.until > 0 && b.until < Date.now()) return false;
+    return true;
+  } catch { return false; }
+}
+
+// Dashboard.acronous.com moderation: ban:<email> (global), 
+// appban:navigwiz:<email> (app ban), restrict:navigwiz:<email> (force free).
+async function navigwizModeration(request, env) {
+  const out = { banned: false, restricted: false };
+  const token = bearerToken(request);
+  if (!token || token.startsWith('ak_')) return out;
+  const payload = decodeTokenPayload(token);
+  const email = payload && typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+  if (!email) return out;
+  const [globalBan, appBan, restricted] = await Promise.all([
+    navActiveFlag(env, `ban:${email}`),
+    navActiveFlag(env, `appban:navigwiz:${email}`),
+    navActiveFlag(env, `restrict:navigwiz:${email}`),
+  ]);
+  out.banned = globalBan || appBan;
+  out.restricted = restricted;
+  return out;
+}
+
 async function navigwizPlanRank(request, env) {
   const token = bearerToken(request);
   if (!token) return { rank: 0, plan: null, signedIn: false };
+  try {
+    const mod = await navigwizModeration(request, env);
+    if (mod.restricted) return { rank: 0, plan: null, signedIn: true, restricted: true };
+  } catch { /* fail open on moderation read error */ }
   const base = (env.BILLING_BASE_URL || 'https://api.acronous.com').replace(/\/$/, '');
   try {
     const r = await fetch(`${base}/v1/billing/status?product=navigwiz`, {
@@ -2075,6 +2137,13 @@ async function handleRequest(request, env, ctx) {
 
   const url = new URL(request.url);
   const path = url.pathname;
+
+  // Dashboard.acronous.com moderation: block banned accounts, restrict others.
+  let mod = { banned: false, restricted: false };
+  try { mod = await navigwizModeration(request, env); } catch {}
+  if (mod.banned && path !== '/health' && path !== '/v1/wakeup') {
+    return respondJson({ response: 'Your Navigwiz access has been suspended by an administrator.', error: 'account_suspended', type: 'error' }, 403);
+  }
 
   switch (path) {
     case '/v1/chat':

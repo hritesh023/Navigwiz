@@ -2,6 +2,16 @@ name = "navigwiz-ai"
 main = "src/index.js"
 compatibility_date = "2026-07-01"
 
+[[kv_namespaces]]
+binding = "AUTH_USERS"
+id = "eb112976703e4447af69c13dd5f8824c"
+
+# Strongly-consistent admin control flags (bans/restrictions).
+[[d1_databases]]
+binding = "CONTROL_DB"
+database_name = "acronous-control"
+database_id = "881ed3c0-6e4e-4ab8-b271-44222187d43c"
+
 # NO [ai] binding. Cloudflare Workers AI is a rate-limited, quota'd service.
 # Every model call in this worker is served by the self-hosted Acronous LLM on
 # our own Contabo VPS (free + unlimited). Do not re-add the AI binding.
@@ -36,6 +46,14 @@ vars = { SEARCH_ENABLED = "true", ENVIRONMENT = "production", CONTABO_LLM_URL = 
 routes = [
   { pattern = "navigwiz-ai.acronous.com", custom_domain = true },
 ]
+[[env.production.kv_namespaces]]
+binding = "AUTH_USERS"
+id = "eb112976703e4447af69c13dd5f8824c"
+
+[[env.production.d1_databases]]
+binding = "CONTROL_DB"
+database_name = "acronous-control"
+database_id = "881ed3c0-6e4e-4ab8-b271-44222187d43c"
 
 [env.development]
 vars = { SEARCH_ENABLED = "false", ENVIRONMENT = "development" }

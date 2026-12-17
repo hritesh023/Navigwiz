@@ -93,6 +93,53 @@ async function saveUser(user, env) {
   await env.AUTH_USERS.put(userKey(user.email), JSON.stringify(user));
 }
 
+// Dashboard moderation controls: global ban:<email> + appban:navigwiz:<email>.
+async function d1ControlFlag(env, key) {
+  if (!env || !env.CONTROL_DB || !key) return undefined;
+  try {
+    const row = await env.CONTROL_DB.prepare('SELECT value, updated_at FROM flags WHERE key = ?').bind(key).first();
+    if (!row) return undefined;
+    return { value: String(row.value || ''), updated_at: Number(row.updated_at || 0) };
+  } catch { return undefined; }
+}
+
+async function activeBanKey(env, key) {
+  const d = await d1ControlFlag(env, key);
+  if (d !== undefined) {
+    if (!d.value) return false;
+    let b = null;
+    try { b = JSON.parse(d.value); } catch { b = {}; }
+    if (b && typeof b.until === 'number' && b.until > 0 && b.until < Date.now()) return false;
+    return true;
+  }
+  if (!env.AUTH_USERS || !key) return false;
+  try {
+    const raw = await env.AUTH_USERS.get(key);
+    if (!raw) return false;
+    let b = null;
+    try { b = JSON.parse(raw); } catch { b = {}; }
+    if (b && typeof b.until === 'number' && b.until > 0 && b.until < Date.now()) return false;
+    return true;
+  } catch { return false; }
+}
+
+async function getAccountBlock(env, email) {
+  const e = String(email || '').trim().toLowerCase();
+  if (!e) return false;
+  const [global, app] = await Promise.all([
+    activeBanKey(env, `ban:${e}`),
+    activeBanKey(env, `appban:navigwiz:${e}`),
+  ]);
+  return global || app;
+}
+
+async function verifyActiveJWT(token, env) {
+  const decoded = await verifyAnyJWT(token, env);
+  if (!decoded) return null;
+  if (await getAccountBlock(env, decoded.email)) return null;
+  return decoded;
+}
+
 function corsResponse(body, status = 200, origin) {
   const headers = { 'Content-Type': 'application/json' };
   // Never reflect arbitrary origins with credentials — allowlist only.
@@ -214,6 +261,7 @@ async function handleAuthRequest(request, url, env) {
   }
 
   async function doLogin(email, password) {
+    if (await getAccountBlock(env, email)) return null;
     const existing = await getUser(email, env);
     if (!existing) return null;
     const hashed = await hashPw(password, existing.salt);
@@ -226,6 +274,7 @@ async function handleAuthRequest(request, url, env) {
       const { email, password, name, redirect } = await request.json();
       if (!email || !password) return corsResponse({ error: 'Email and password are required' }, 400, origin);
       if (password.length < 6) return corsResponse({ error: 'Password must be at least 6 characters' }, 400, origin);
+      if (await getAccountBlock(env, email)) return corsResponse({ error: 'This account has been suspended by an administrator.' }, 403, origin);
 
       // If user already exists (from any Acronous app), log them in directly
       const loginToken = await doLogin(email, password);
@@ -265,6 +314,7 @@ async function handleAuthRequest(request, url, env) {
     try {
       const { email, password } = await request.json();
       if (!email || !password) return corsResponse({ error: 'Email and password are required' }, 400, origin);
+      if (await getAccountBlock(env, email)) return corsResponse({ error: 'This account has been suspended by an administrator.' }, 403, origin);
       const user = await getUser(email, env);
       if (!user) return corsResponse({ error: 'Invalid email or password' }, 401, origin);
       const hashed = await hashPw(password, user.salt);
@@ -280,6 +330,7 @@ async function handleAuthRequest(request, url, env) {
     try {
       const { email, password, redirect } = await request.json();
       if (!email || !password) return corsResponse({ error: 'Email and password are required' }, 400, origin);
+      if (await getAccountBlock(env, email)) return corsResponse({ error: 'This account has been suspended by an administrator.' }, 403, origin);
       const user = await getUser(email, env);
       if (!user) return corsResponse({ error: 'Invalid email or password' }, 401, origin);
       const hashed = await hashPw(password, user.salt);
@@ -301,7 +352,7 @@ async function handleAuthRequest(request, url, env) {
   if (path === '/api/auth/verify') {
     const token = getTokenFromReq(request);
     if (!token) return corsResponse({ valid: false }, 200, origin);
-    const decoded = await verifyAnyJWT(token, env);
+    const decoded = await verifyActiveJWT(token, env);
     if (!decoded) return corsResponse({ valid: false }, 200, origin);
     return corsResponse({ valid: true, user: { id: decoded.id, email: decoded.email, name: decoded.name } }, 200, origin);
   }
@@ -309,7 +360,7 @@ async function handleAuthRequest(request, url, env) {
   if (path === '/api/auth/me') {
     const token = getTokenFromReq(request);
     if (!token) return corsResponse({ error: 'Not authenticated' }, 401, origin);
-    const decoded = await verifyAnyJWT(token, env);
+    const decoded = await verifyActiveJWT(token, env);
     if (!decoded) return corsResponse({ error: 'Not authenticated' }, 401, origin);
     return corsResponse({ user: { id: decoded.id, email: decoded.email, name: decoded.name } }, 200, origin);
   }
@@ -321,7 +372,7 @@ async function handleAuthRequest(request, url, env) {
   if (path === '/' || path === '/login' || path === '/login.html') {
     const token = getTokenFromReq(request);
     if (token) {
-      const decoded = await verifyAnyJWT(token, env);
+      const decoded = await verifyActiveJWT(token, env);
       if (decoded) {
         // Already authenticated — redirect to the Navigwiz app
         const appUrl = env.NAVIGWIZ_APP_URL || NAVIGWIZ_APP;
@@ -336,7 +387,7 @@ async function handleAuthRequest(request, url, env) {
   if (path === '/signup' || path === '/signup.html') {
     const token = getTokenFromReq(request);
     if (token) {
-      const decoded = await verifyAnyJWT(token, env);
+      const decoded = await verifyActiveJWT(token, env);
       if (decoded) {
         const sep = (url.searchParams.get('redirect') || '/').includes('?') ? '&' : '?';
         return redirectResponse((url.searchParams.get('redirect') || '/') + sep + 'token=' + token);
@@ -348,7 +399,7 @@ async function handleAuthRequest(request, url, env) {
   if (path === '/dashboard' || path === '/dashboard.html') {
     const token = getTokenFromReq(request);
     if (!token) return redirectResponse('/login?redirect=' + encodeURIComponent(url.pathname));
-    const decoded = await verifyAnyJWT(token, env);
+    const decoded = await verifyActiveJWT(token, env);
     if (!decoded) return redirectResponse('/login?redirect=' + encodeURIComponent(url.pathname));
     return htmlResponse(dashboardPage(decoded, token));
   }
@@ -413,7 +464,7 @@ export default {
     // Handle ?token=xxx from URL (passed by auth dashboard via SSO redirect)
     const urlToken = url.searchParams.get('token');
     if (urlToken) {
-      const decoded = await verifyAnyJWT(urlToken, env);
+      const decoded = await verifyActiveJWT(urlToken, env);
       if (decoded) {
         url.searchParams.delete('token');
         const originalHost = request.headers.get('X-Forwarded-Host') || url.hostname;
