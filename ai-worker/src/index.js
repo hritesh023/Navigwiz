@@ -1153,11 +1153,12 @@ async function ddgHtmlSearch(query, maxResults = 10) {
 // Fast general search: all free keyless APIs in parallel with a tight total
 // budget. Real web results (Bing RSS) lead, then encyclopedic/research sources.
 async function searchFromWeb(query, maxResults = 10) {
-  const [wiki, wikiOpen, ddg, web, hn, gdelt, arxiv, ol] = await Promise.all([
+  const [wiki, wikiOpen, ddg, web, bing, hn, gdelt, arxiv, ol] = await Promise.all([
     withTimeout(wikipediaSearch(query, Math.min(maxResults, 5)), 2500).catch(() => []),
     withTimeout(wikipediaOpenSearch(query, 5), 2500).catch(() => []),
     withTimeout(ddgInstantSearch(query, 5), 2500).catch(() => []),
     withTimeout(ddgHtmlSearch(query, Math.min(maxResults, 10)), 2000).catch(() => []),
+    withTimeout(bingRssSearch(query, Math.min(maxResults, 10)), 1600).catch(() => []),
     withTimeout(hnSearch(query, Math.min(maxResults, 6)), 2500).catch(() => []),
     withTimeout(gdeltSearch(query, Math.min(maxResults, 6)), 2800).catch(() => []),
     withTimeout(arxivSearch(query, 3), 2800).catch(() => []),
@@ -1172,7 +1173,7 @@ async function searchFromWeb(query, maxResults = 10) {
       publishedDate: r.publishedDate || null,
     }));
   const parts = {
-    web: toMerged(web),
+    web: toMerged(web.length ? web : bing),
     wiki: toMerged(wiki),
     wikiOpen: toMerged(wikiOpen),
     ddg: toMerged(ddg),
@@ -2062,11 +2063,12 @@ async function handleSearch(request, env, ctx) {
       img_src: r.img_src || null,
       publishedDate: r.publishedDate || null,
     }));
-  const slots = { web: [], wiki: [], wikiOpen: [], ddg: [], hn: [], gdelt: [], arxiv: [], ol: [] };
+  const slots = { web: [], bing: [], wiki: [], wikiOpen: [], ddg: [], hn: [], gdelt: [], arxiv: [], ol: [] };
   const p =
     (promise, key) => withTimeout(promise, 1400).then((r) => { slots[key] = toMerged(r); }).catch(() => {});
   const tasks = [
     p(ddgHtmlSearch(query, 10), 'web'),
+    p(bingRssSearch(query, 10), 'bing'),
     p(wikipediaSearch(query, category === 'images' ? 4 : 8), 'wiki'),
     p(wikipediaOpenSearch(query, 5), 'wikiOpen'),
     p(ddgInstantSearch(query, 5), 'ddg'),
@@ -2080,6 +2082,7 @@ async function handleSearch(request, env, ctx) {
   }
   const allDone = Promise.all(tasks);
   await Promise.race([allDone, new Promise((res) => setTimeout(res, 950))]);
+  if (!slots.web.length && slots.bing.length) slots.web = slots.bing;
   let merged = orderMerged(slots, query);
   if (merged.length === 0) {
     // Nothing arrived in the fast window: give the still-running sources the
