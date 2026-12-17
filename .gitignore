@@ -56,3 +56,5 @@ app.*.map.json
 
 # Dependencies (never commit)
 **/node_modules/
+
+/releases/
