@@ -1059,24 +1059,105 @@ function wantsCodeResults(query) {
   return /(python|javascript|typescript|flutter|dart|java\b|rust|\bgo\b|code|error|exception|function|how to|fix|debug|\bapi\b|regex|sql|install)/i.test(query || '');
 }
 function orderMerged(parts, query) {
+  const web = parts.web || [];
   if (wantsFreshResults(query)) {
-    return [...parts.gdelt, ...parts.hn, ...parts.ddg, ...parts.wiki, ...parts.wikiOpen, ...parts.arxiv, ...parts.ol];
+    return [...web, ...parts.gdelt, ...parts.hn, ...parts.ddg, ...parts.wiki, ...parts.wikiOpen, ...parts.arxiv, ...parts.ol];
   }
   if (wantsCodeResults(query)) {
-    return [...parts.hn, ...parts.gdelt, ...parts.ddg, ...parts.wiki, ...parts.wikiOpen, ...parts.arxiv, ...parts.ol];
+    return [...web, ...parts.hn, ...parts.gdelt, ...parts.ddg, ...parts.wiki, ...parts.wikiOpen, ...parts.arxiv, ...parts.ol];
   }
-  return [...parts.wiki, ...parts.wikiOpen, ...parts.ddg, ...parts.hn, ...parts.gdelt, ...parts.arxiv, ...parts.ol];
+  return [...web, ...parts.wiki, ...parts.wikiOpen, ...parts.ddg, ...parts.hn, ...parts.gdelt, ...parts.arxiv, ...parts.ol];
 }
 
-// Fast general search: all free keyless JSON APIs in parallel with a tight
-// total budget (~2.5s). No paid APIs, no keys, no rate-limited sources,
-// no HTML scraping. DDG Instant + Wikipedia OpenSearch guarantee general
-// queries ("best phone", short names) return something.
+// General web results via Bing's public RSS endpoint (keyless, fast, no
+// scraping). Gives real web results for product/how-to/comparison queries that
+// encyclopedias and research APIs don't cover.
+function decodeXmlEntities(s) {
+  return String(s || '')
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
+    .replace(/&#0?39;|&apos;/g, "'").replace(/&amp;/g, '&')
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(parseInt(d, 10)));
+}
+async function bingRssSearch(query, maxResults = 10) {
+  // Kept as a tiny secondary fallback; Bing's RSS endpoint often returns
+  // dictionary/noise results, so DDG HTML is the primary general web source.
+  try {
+    const response = await fetchWithTimeout(
+      `https://www.bing.com/search?q=${encodeURIComponent(query)}&format=rss`,
+      { headers: { Accept: 'application/rss+xml, application/xml;q=0.9, */*;q=0.8' } },
+      1200
+    );
+    if (!response.ok) return [];
+    const xml = await response.text();
+    const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/gi)].slice(0, maxResults);
+    const out = [];
+    for (const m of items) {
+      const block = m[1];
+      const pick = (tag) => {
+        const r = block.match(new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, 'i'));
+        return r ? decodeXmlEntities(r[1]).replace(/\s+/g, ' ').trim() : '';
+      };
+      const title = pick('title');
+      const url = pick('link');
+      if (!title || !isAbsoluteHttpUrl(url)) continue;
+      out.push({ title, url, snippet: pick('description').slice(0, 300), img_src: null, publishedDate: pick('pubDate') || null });
+    }
+    return out;
+  } catch (_) {
+    return [];
+  }
+}
+
+// DuckDuckGo HTML endpoint: free, keyless, fast general web results.
+async function ddgHtmlSearch(query, maxResults = 10) {
+  try {
+    const response = await fetchWithTimeout(
+      `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`,
+      {
+        headers: {
+          Accept: 'text/html,application/xhtml+xml',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        },
+      },
+      1800
+    );
+    if (!response.ok) return [];
+    const html = await response.text();
+    const strip = (s) => decodeXmlEntities(String(s || '').replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+    const blocks = html.split(/<div class="result(?:\s+results_links[^"]*)?"/).slice(1);
+    const out = [];
+    for (const block of blocks) {
+      if (out.length >= maxResults) break;
+      const lm = block.match(/<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
+      if (!lm) continue;
+      const url = normalizeResultUrl(decodeXmlEntities(lm[1]));
+      const title = strip(lm[2]);
+      if (!url || !title) continue;
+      const sm = block.match(/class="result__snippet"[^>]*>([\s\S]*?)<\/(?:a|div)>/i);
+      out.push({
+        title,
+        url,
+        snippet: sm ? strip(sm[1]).slice(0, 300) : '',
+        img_src: null,
+        publishedDate: null,
+      });
+    }
+    return out;
+  } catch (_) {
+    return [];
+  }
+}
+
+// Fast general search: all free keyless APIs in parallel with a tight total
+// budget. Real web results (Bing RSS) lead, then encyclopedic/research sources.
 async function searchFromWeb(query, maxResults = 10) {
-  const [wiki, wikiOpen, ddg, hn, gdelt, arxiv, ol] = await Promise.all([
+  const [wiki, wikiOpen, ddg, web, hn, gdelt, arxiv, ol] = await Promise.all([
     withTimeout(wikipediaSearch(query, Math.min(maxResults, 5)), 2500).catch(() => []),
     withTimeout(wikipediaOpenSearch(query, 5), 2500).catch(() => []),
     withTimeout(ddgInstantSearch(query, 5), 2500).catch(() => []),
+    withTimeout(ddgHtmlSearch(query, Math.min(maxResults, 10)), 2000).catch(() => []),
     withTimeout(hnSearch(query, Math.min(maxResults, 6)), 2500).catch(() => []),
     withTimeout(gdeltSearch(query, Math.min(maxResults, 6)), 2800).catch(() => []),
     withTimeout(arxivSearch(query, 3), 2800).catch(() => []),
@@ -1091,6 +1172,7 @@ async function searchFromWeb(query, maxResults = 10) {
       publishedDate: r.publishedDate || null,
     }));
   const parts = {
+    web: toMerged(web),
     wiki: toMerged(wiki),
     wikiOpen: toMerged(wikiOpen),
     ddg: toMerged(ddg),
@@ -1933,9 +2015,9 @@ async function handleAnswer(request, env) {
           ? [{ role: 'user', content: `User query: ${query}\n\nCurrent web search results:\n${context}\n\nAnswer based on the results and cite sources by URL.` }]
           : [{ role: 'user', content: query }]),
       ],
-      maxTokens: 2048,
+      maxTokens: 1024,
       temperature: 0.7,
-      timeoutMs: 45000,
+      timeoutMs: 22000,
       task: 'chat',
     });
     if (!content || !content.trim()) throw new Error('empty answer');
@@ -1968,17 +2050,10 @@ async function handleSearch(request, env, ctx) {
     }
   } catch (_) {}
 
-  // Fast path: free keyless JSON APIs in parallel, ~2.8s budget.
-  const [wiki, wikiOpen, ddg, hn, gdelt, arxiv, ol] = await Promise.all([
-    withTimeout(wikipediaSearch(query, category === 'images' ? 4 : 8), 2500).catch(() => []),
-    withTimeout(wikipediaOpenSearch(query, 5), 2500).catch(() => []),
-    withTimeout(ddgInstantSearch(query, 5), 2500).catch(() => []),
-    withTimeout(hnSearch(query, 8), 2500).catch(() => []),
-    withTimeout(gdeltSearch(query, 10), 2800).catch(() => []),
-    withTimeout(arxivSearch(query, 5), 2800).catch(() => []),
-    withTimeout(openLibrarySearch(query, 5), 2500).catch(() => []),
-  ]);
-
+  // Fast honest search: fire the free keyless JSON APIs in parallel, wait at
+  // most ~950ms for the fast sources to answer, and use whatever arrived. If
+  // nothing has arrived yet, wait for the remaining promises (bounded ~1.4s)
+  // instead of blocking every search on the slowest provider.
   const toMerged = (list) =>
     (list || []).map((r) => ({
       title: r.title || '',
@@ -1987,22 +2062,33 @@ async function handleSearch(request, env, ctx) {
       img_src: r.img_src || null,
       publishedDate: r.publishedDate || null,
     }));
-  let merged = orderMerged(
-    {
-      wiki: toMerged(wiki),
-      wikiOpen: toMerged(wikiOpen),
-      ddg: toMerged(ddg),
-      hn: toMerged(hn),
-      gdelt: toMerged(gdelt),
-      arxiv: toMerged(arxiv),
-      ol: toMerged(ol),
-    },
-    query
-  );
-
+  const slots = { web: [], wiki: [], wikiOpen: [], ddg: [], hn: [], gdelt: [], arxiv: [], ol: [] };
+  const p =
+    (promise, key) => withTimeout(promise, 1400).then((r) => { slots[key] = toMerged(r); }).catch(() => {});
+  const tasks = [
+    p(ddgHtmlSearch(query, 10), 'web'),
+    p(wikipediaSearch(query, category === 'images' ? 4 : 8), 'wiki'),
+    p(wikipediaOpenSearch(query, 5), 'wikiOpen'),
+    p(ddgInstantSearch(query, 5), 'ddg'),
+    p(hnSearch(query, 8), 'hn'),
+    p(gdeltSearch(query, 10), 'gdelt'),
+    p(arxivSearch(query, 5), 'arxiv'),
+    p(openLibrarySearch(query, 5), 'ol'),
+  ];
   if (category === 'images') {
-    const commonsResults = await withTimeout(commonsImageSearch(query, 10), 2500).catch(() => []);
-    merged.push(...toMerged(commonsResults));
+    tasks.push(p(commonsImageSearch(query, 10), 'commons'));
+  }
+  const allDone = Promise.all(tasks);
+  await Promise.race([allDone, new Promise((res) => setTimeout(res, 950))]);
+  let merged = orderMerged(slots, query);
+  if (merged.length === 0) {
+    // Nothing arrived in the fast window: give the still-running sources the
+    // rest of their bounded budget rather than returning an empty page early.
+    await allDone;
+    merged = orderMerged(slots, query);
+  }
+  if (category === 'images' && Array.isArray(slots.commons)) {
+    merged.push(...slots.commons);
   }
 
   merged = cleanSearchResults(dedupeByUrl(merged)).slice(0, 50);

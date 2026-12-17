@@ -295,7 +295,7 @@ class AIService extends ChangeNotifier {
                 'session_id': 'navigwiz',
               }),
             )
-            .timeout(const Duration(seconds: 60));
+            .timeout(const Duration(seconds: 25));
 
         if (response.statusCode >= 200 && response.statusCode < 300) {
           final decoded = json.decode(response.body);
@@ -385,7 +385,7 @@ class AIService extends ChangeNotifier {
     Object? lastError;
     for (var attempt = 0; attempt < 2; attempt++) {
       if (attempt > 0) {
-        await Future.delayed(const Duration(milliseconds: 600));
+        await Future.delayed(const Duration(milliseconds: 250));
       }
       try {
         final uri = Uri.parse('${AppConfig.workerUrl}/search').replace(queryParameters: {
@@ -393,7 +393,7 @@ class AIService extends ChangeNotifier {
           'category': category,
         });
         final response = await http.get(uri, headers: {'Accept': 'application/json'}).timeout(
-          const Duration(seconds: 8),
+          const Duration(seconds: 5),
         );
 
         if (response.statusCode != 200) {

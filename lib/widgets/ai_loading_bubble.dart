@@ -46,8 +46,8 @@ class _AiLoadingBubbleState extends State<AiLoadingBubble>
   List<String> get _phases =>
       widget.phases ??
       (widget.label.isEmpty
-          ? const ['Thinking', 'Recalling memory', 'Writing']
-          : [widget.label, 'Recalling memory', 'Writing']);
+          ? const ['Working on this…', 'Thinking it through…', 'Writing the response…']
+          : [widget.label, 'Thinking it through…', 'Writing the response…']);
 
   String get _honestLabel {
     final base = _phases[_phase.clamp(0, _phases.length - 1)];

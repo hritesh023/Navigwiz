@@ -2,11 +2,9 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
-import '../models/agent_response.dart';
 import '../services/ai_service.dart';
 import '../services/browser_service.dart';
 import 'markdown_body.dart';
-import 'ai_loading_bubble.dart';
 
 class NavigwizSearchResults extends StatefulWidget {
   final String query;
@@ -23,105 +21,162 @@ class NavigwizSearchResults extends StatefulWidget {
 class _NavigwizSearchResultsState extends State<NavigwizSearchResults> {
   SearchResponse? _searchResponse;
   bool _isLoading = true;
-  bool _isAiLoading = true;
+  bool _isAiLoading = false;
+  String? _searchError;
+  int _elapsedSeconds = 0;
+  Timer? _elapsedTimer;
 
   @override
   void initState() {
     super.initState();
+    _elapsedTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted && (_isLoading || _isAiLoading)) {
+        setState(() => _elapsedSeconds++);
+      }
+    });
     _performSearch();
+  }
+
+  @override
+  void dispose() {
+    _elapsedTimer?.cancel();
+    super.dispose();
   }
 
   Future<void> _performSearch() async {
     final aiService = Provider.of<AIService>(context, listen: false);
+    if (mounted) {
+      setState(() {
+        _isLoading = true;
+        _isAiLoading = false;
+        _searchError = null;
+        _elapsedSeconds = 0;
+      });
+    }
+    final startedAt = DateTime.now();
+
+    // Categories fetch independently in the background and enrich the page
+    // as soon as they arrive; they never block the main web results.
+    final imagesFuture = aiService
+        .searchImages(widget.query)
+        .timeout(const Duration(seconds: 3), onTimeout: () => const <SearchResult>[])
+        .catchError((_) => const <SearchResult>[]);
+    final videosFuture = aiService
+        .searchByCategory(widget.query, 'videos')
+        .timeout(const Duration(seconds: 3), onTimeout: () => const <SearchResult>[])
+        .catchError((_) => const <SearchResult>[]);
+    final newsFuture = aiService
+        .searchByCategory(widget.query, 'news')
+        .timeout(const Duration(seconds: 3), onTimeout: () => const <SearchResult>[])
+        .catchError((_) => const <SearchResult>[]);
+
+    List<SearchResult> webResults = const <SearchResult>[];
+    String? error;
+    try {
+      webResults = await aiService
+          .searchWeb(widget.query, forceRefresh: true)
+          .timeout(const Duration(seconds: 7));
+    } catch (e) {
+      error = 'The search took too long or could not reach the network.';
+    }
+    if (!mounted) return;
+    final tookMs = DateTime.now().difference(startedAt).inMilliseconds;
     setState(() {
-      _isLoading = true;
-      _isAiLoading = true;
+      _isLoading = false;
+      _searchError = (webResults.isEmpty && error != null) ? error : null;
+      _searchResponse = SearchResponse(
+        aiAnswer: '',
+        results: webResults,
+        suggestions: _suggestionsFor(webResults),
+        resultCount: webResults.length,
+        searchTime: '${tookMs}ms',
+      );
+      _isAiLoading = webResults.isNotEmpty;
     });
 
-    // Results page + AI answer fire TOGETHER in parallel (not serially):
-    // links render as soon as /search returns (~1s) while the single
-    // /v1/chat roundtrip (fast search + LLM) lands the AI Overview on top
-    // when ready. Total wait = max, never sum.
-    final resultsFuture = aiService.searchWithOverview(
-      widget.query,
-      forceRefresh: true,
-      waitForAi: false,
-    );
-    final aiFuture =
-        aiService.sendAgentMessage(widget.query, mode: 'web_search');
+    // Merge category results when ready without touching the main list.
+    unawaited(imagesFuture.then((list) => _mergeCategory(images: list)));
+    unawaited(videosFuture.then((list) => _mergeCategory(videos: list)));
+    unawaited(newsFuture.then((list) => _mergeCategory(news: list)));
 
-    unawaited(resultsFuture.then((response) {      if (!mounted) return;
-      setState(() {
-        final currentAi = _searchResponse?.aiAnswer ?? '';
-        _searchResponse = SearchResponse(
-          aiAnswer: currentAi,
-          results: response.results,
-          imageResults: response.imageResults,
-          newsResults: response.newsResults,
-          videoResults: response.videoResults,
-          bookResults: response.bookResults,
-          suggestions: response.suggestions,
-          infoboxes: response.infoboxes,
-          answers: response.answers,
-          resultCount: response.resultCount,
-          searchTime: response.searchTime,
-        );
-        _isLoading = false;
-      });
-    }).catchError((_) {
-      if (mounted) setState(() => _isLoading = false);
-    }));
+    if (webResults.isEmpty) {
+      if (mounted) setState(() => _isAiLoading = false);
+      return;
+    }
 
-    unawaited(aiFuture.then((agent) {
+    // Honest AI Overview: request only the summary over the results already
+    // on screen, with a bounded timeout so it can never spin forever.
+    try {
+      final answer = await aiService
+          .getAiAnswerForSearch(webResults, widget.query)
+          .timeout(const Duration(seconds: 24), onTimeout: () => '');
       if (!mounted) return;
       setState(() {
         _isAiLoading = false;
-        final answer = agent.response.trim();
-        final current = _searchResponse;
-        if (answer.isNotEmpty) {
-          _searchResponse = SearchResponse(
-            aiAnswer: answer,
-            results: current?.results ?? _agentSourcesAsResults(agent),
-            imageResults: current?.imageResults ?? const [],
-            newsResults: current?.newsResults ?? const [],
-            videoResults: current?.videoResults ?? const [],
-            bookResults: current?.bookResults ?? const [],
-            suggestions: current?.suggestions ?? const [],
-            infoboxes: current?.infoboxes ?? const [],
-            answers: current?.answers ?? const [],
-            resultCount: current?.resultCount,
-            searchTime: current?.searchTime ?? '',
-          );
-        } else if (current == null) {
-          // Chat empty but finished: fall back to agent sources as links.
-          final fallback = _agentSourcesAsResults(agent);
-          if (fallback.isNotEmpty) {
-            _searchResponse = SearchResponse(
-              aiAnswer: '',
-              results: fallback,
-              resultCount: fallback.length,
-            );
-          }
+        final trimmed = answer.trim();
+        if (trimmed.isNotEmpty) {
+          _setAiAnswer(trimmed);
         }
       });
-    }).catchError((_) {
+    } catch (_) {
       if (mounted) setState(() => _isAiLoading = false);
-    }));
+    }
   }
 
-  /// Converts agent sources to result cards so the page never ends up with
-  /// links missing when /search returns empty but chat found sources.
-  List<SearchResult> _agentSourcesAsResults(AgentResponse agent) {
-    return agent.sources
-        .where((s) => s.title.isNotEmpty && s.url.isNotEmpty)
-        .take(10)
-        .map((s) => SearchResult(
-              title: s.title,
-              url: s.url,
-              description: s.snippet,
-              relevanceScore: 0.8,
-            ))
-        .toList();
+  List<String> _suggestionsFor(List<SearchResult> results) {
+    final out = <String>[];
+    for (final r in results.take(6)) {
+      final title = r.title.trim();
+      if (title.isNotEmpty &&
+          title.toLowerCase() != widget.query.trim().toLowerCase()) {
+        out.add(title);
+        if (out.length >= 3) break;
+      }
+    }
+    return out;
+  }
+
+  void _mergeCategory({
+    List<SearchResult>? images,
+    List<SearchResult>? videos,
+    List<SearchResult>? news,
+  }) {
+    if (!mounted) return;
+    final cur = _searchResponse;
+    if (cur == null) return;
+    setState(() {
+      _searchResponse = SearchResponse(
+        aiAnswer: cur.aiAnswer,
+        results: cur.results,
+        imageResults: images ?? cur.imageResults,
+        videoResults: videos ?? cur.videoResults,
+        bookResults: cur.bookResults,
+        newsResults: news ?? cur.newsResults,
+        suggestions: cur.suggestions,
+        infoboxes: cur.infoboxes,
+        answers: cur.answers,
+        resultCount: cur.resultCount,
+        searchTime: cur.searchTime,
+      );
+    });
+  }
+
+  void _setAiAnswer(String answer) {
+    final cur = _searchResponse;
+    if (cur == null) return;
+    _searchResponse = SearchResponse(
+      aiAnswer: answer,
+      results: cur.results,
+      imageResults: cur.imageResults,
+      videoResults: cur.videoResults,
+      newsResults: cur.newsResults,
+      bookResults: cur.bookResults,
+      suggestions: cur.suggestions,
+      infoboxes: cur.infoboxes,
+      answers: cur.answers,
+      resultCount: cur.resultCount,
+      searchTime: cur.searchTime,
+    );
   }
 
   void _openUrl(String url) {
@@ -131,7 +186,6 @@ class _NavigwizSearchResultsState extends State<NavigwizSearchResults> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-
     return Container(
       color: theme.scaffoldBackgroundColor,
       child: _isLoading && _searchResponse == null
@@ -142,32 +196,87 @@ class _NavigwizSearchResultsState extends State<NavigwizSearchResults> {
 
   Widget _buildLoading(ThemeData theme) {
     final primary = theme.colorScheme.primary;
-    return Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Container(
-            width: 56,
-            height: 56,
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                colors: [primary, primary.withValues(alpha: 0.6)],
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-              ),
-              borderRadius: BorderRadius.circular(18),
-              boxShadow: [
-                BoxShadow(
-                  color: primary.withValues(alpha: 0.3),
-                  blurRadius: 18,
-                  offset: const Offset(0, 6),
-                ),
-              ],
+    final slow = _elapsedSeconds >= 5;
+    final label = slow
+        ? 'Still searching the web… ${_elapsedSeconds}s'
+        : 'Searching the web…';
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 20, 16, 24),
+      children: [
+        Row(
+          children: [
+            SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(strokeWidth: 2, color: primary),
             ),
-            child: const Icon(Icons.search, color: Colors.white, size: 28),
+            const SizedBox(width: 10),
+            Expanded(
+              child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 220),
+                child: Text(
+                  label,
+                  key: ValueKey(label),
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: theme.colorScheme.onSurface,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 18),
+        // Honest structural placeholder for results while the real request is
+        // in flight. Removed the instant results/error arrive (bounded 7s).
+        for (var i = 0; i < 4; i++) ...[
+          _loadingCard(theme, i == 0),
+          const SizedBox(height: 10),
+        ],
+      ],
+    );
+  }
+
+  Widget _loadingCard(ThemeData theme, bool featured) {
+    final base = theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.10);
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: theme.dividerColor.withValues(alpha: 0.35)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  color: base,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Container(height: 12, width: featured ? 220 : 180, color: base),
+                    const SizedBox(height: 8),
+                    Container(height: 10, width: 90, color: base),
+                  ],
+                ),
+              ),
+            ],
           ),
-          const SizedBox(height: 14),
-          const AiLoadingBubble(label: 'Navigwiz agentic AI is finding the best results'),
+          const SizedBox(height: 12),
+          Container(height: 10, width: double.infinity, color: base),
+          const SizedBox(height: 6),
+          Container(height: 10, width: featured ? 240 : 190, color: base),
         ],
       ),
     );
@@ -179,7 +288,61 @@ class _NavigwizSearchResultsState extends State<NavigwizSearchResults> {
     final images = response?.imageResults ?? <SearchResult>[];
     final items = <Widget>[];
 
-    // AI Overview ALWAYS first — live answer, loading skeleton, or fallback.
+    if (_searchError != null) {
+      items.add(Padding(
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
+        child: Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: Colors.redAccent.withValues(alpha: 0.35)),
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(Icons.error_outline, size: 18, color: Colors.redAccent.shade100),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Search could not be completed',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: theme.colorScheme.onSurface,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      _searchError!,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    TextButton.icon(
+                      onPressed: _performSearch,
+                      icon: const Icon(Icons.refresh, size: 15),
+                      label: const Text('Retry search'),
+                      style: TextButton.styleFrom(
+                        padding: EdgeInsets.zero,
+                        minimumSize: const Size(0, 30),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ));
+    }
+
+    // AI Overview first: live answer, honest in-flight state, or unavailable.
     items.add(Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
       child: _isAiLoading && (response?.aiAnswer.isEmpty ?? true)
@@ -188,7 +351,6 @@ class _NavigwizSearchResultsState extends State<NavigwizSearchResults> {
               ? _buildAiAnswer(theme)
               : _buildAiEmpty(theme),
     ));
-    // Photos strip when the query merits visuals (image results present).
     if (images.isNotEmpty) {
       items.add(_buildImageStrip(theme, images, 'Photos', Icons.image_outlined));
     }
@@ -208,7 +370,7 @@ class _NavigwizSearchResultsState extends State<NavigwizSearchResults> {
       items.add(_buildSuggestions(theme));
     }
     if (results.isEmpty) {
-      items.add(_buildEmptyState(theme));
+      if (!_isLoading) items.add(_buildEmptyState(theme));
     } else {
       for (final r in results) {
         items.add(Padding(
@@ -365,6 +527,7 @@ class _NavigwizSearchResultsState extends State<NavigwizSearchResults> {
 
   Widget _buildAiLoading(ThemeData theme) {
     final primary = theme.colorScheme.primary;
+    final slow = _elapsedSeconds >= 8;
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
@@ -376,26 +539,35 @@ class _NavigwizSearchResultsState extends State<NavigwizSearchResults> {
         children: [
           Row(
             children: [
-              Container(
-                width: 24,
-                height: 24,
-                decoration: BoxDecoration(
-                  color: primary,
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: const Padding(
-                  padding: EdgeInsets.all(5),
-                  child: CircularProgressIndicator(
-                      strokeWidth: 2, color: Colors.white),
+              SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(strokeWidth: 2, color: primary),
+              ),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Text(
+                  slow
+                      ? 'Still summarising the top results… ${_elapsedSeconds}s'
+                      : 'Summarising the top results…',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: theme.colorScheme.onSurface,
+                  ),
                 ),
               ),
-              const SizedBox(width: 8),
-              Text('AI Overview — answering…',
-                  style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w700,
-                      color: theme.colorScheme.onSurface)),
             ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            slow
+                ? 'The links below are already ready to read.'
+                : 'Reading the pages already found for you.',
+            style: TextStyle(
+              fontSize: 11.5,
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
           ),
           const SizedBox(height: 12),
           _shimmerLine(theme, double.infinity),
@@ -719,6 +891,12 @@ class _NavigwizSearchResultsState extends State<NavigwizSearchResults> {
                 style: TextStyle(
                     fontSize: 12,
                     color: theme.colorScheme.onSurfaceVariant)),
+            const SizedBox(height: 8),
+            TextButton.icon(
+              onPressed: _performSearch,
+              icon: const Icon(Icons.refresh, size: 16),
+              label: const Text('Search again'),
+            ),
           ],
         ),
       ),

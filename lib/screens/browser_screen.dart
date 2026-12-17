@@ -598,26 +598,28 @@ class _BrowserScreenState extends State<BrowserScreen> {
   }
 
   Widget _buildLiveWallpaperHint(ThemeService themeService) {
-    return TweenAnimationBuilder<double>(
-      duration: const Duration(seconds: 5),
-      tween: Tween(begin: 0, end: 1),
-      builder: (context, value, child) {
-        return Container(
-          width: 220,
-          height: 4,
+    // Honest static indicator - the old 5-second animated bar looked like fake
+    // loading progress even though nothing was being fetched.
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: 7,
+          height: 7,
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(999),
-            gradient: LinearGradient(
-              begin: Alignment.centerLeft,
-              end: Alignment.centerRight,
-              colors: [
-                themeService.primaryColor.withValues(alpha: 0.2 + value * 0.4),
-                Theme.of(context).colorScheme.secondary,
-              ],
-            ),
+            color: themeService.primaryColor,
+            shape: BoxShape.circle,
           ),
-        );
-      },
+        ),
+        const SizedBox(width: 7),
+        Text(
+          'Live wallpaper active',
+          style: TextStyle(
+            fontSize: 12,
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+          ),
+        ),
+      ],
     );
   }
 
